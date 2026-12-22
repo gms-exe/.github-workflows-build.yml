@@ -26,6 +26,7 @@ jobs:
               repositories { google(); mavenCentral() }
           }
           include ':app'
+          rootProject.name = 'MyBrowser'
           EOF
 
           cat > app/build.gradle <<'EOF'
