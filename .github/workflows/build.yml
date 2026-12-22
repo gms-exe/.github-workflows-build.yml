@@ -1,0 +1,280 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create the app
+        run: |
+          mkdir -p app/src/main/java/com/me/browser app/src/main/assets
+          curl -fsSL https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts -o app/src/main/assets/hosts.txt
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.0' }
+          android {
+              namespace 'com.me.browser'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.me.browser'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="My Browser"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/me/browser/MainActivity.java <<'EOF'
+          package com.me.browser;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.inputmethod.EditorInfo;
+          import android.view.inputmethod.InputMethodManager;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.Toast;
+          import java.io.BufferedReader;
+          import java.io.ByteArrayInputStream;
+          import java.io.InputStreamReader;
+          import java.util.ArrayList;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Set;
+
+          public class MainActivity extends Activity {
+              private static final String HOME = "https://duckduckgo.com/";
+              private final List<WebView> tabs = new ArrayList<>();
+              private volatile Set<String> blocked = new HashSet<>();
+              private int current = 0;
+              private EditText address;
+              private Button tabButton;
+              private FrameLayout page;
+              private SharedPreferences saved;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  saved = getSharedPreferences("bookmarks", MODE_PRIVATE);
+                  loadBlockList();
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  LinearLayout bar = new LinearLayout(this);
+
+                  address = new EditText(this);
+                  address.setSingleLine(true);
+                  address.setHint("Search or type a website");
+                  address.setSelectAllOnFocus(true);
+                  address.setImeOptions(EditorInfo.IME_ACTION_GO);
+                  address.setOnEditorActionListener((v, id, event) -> {
+                      go(address.getText().toString().trim());
+                      return true;
+                  });
+                  bar.addView(address, new LinearLayout.LayoutParams(0, -2, 1));
+
+                  tabButton = button(bar, "1", v -> showTabs());
+                  button(bar, "\u2606", v -> addBookmark());
+                  button(bar, "\u2630", v -> showBookmarks());
+
+                  page = new FrameLayout(this);
+                  root.addView(bar);
+                  root.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
+                  setContentView(root);
+                  newTab(HOME);
+              }
+
+              private Button button(LinearLayout bar, String text, View.OnClickListener action) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setMinWidth(0);
+                  b.setMinimumWidth(0);
+                  b.setOnClickListener(action);
+                  int width = (int) (48 * getResources().getDisplayMetrics().density);
+                  bar.addView(b, new LinearLayout.LayoutParams(width, -2));
+                  return b;
+              }
+
+              private void loadBlockList() {
+                  new Thread(() -> {
+                      Set<String> set = new HashSet<>();
+                      try (BufferedReader r = new BufferedReader(
+                              new InputStreamReader(getAssets().open("hosts.txt")))) {
+                          String line;
+                          while ((line = r.readLine()) != null) {
+                              String[] p = line.trim().split("\\s+");
+                              if (p.length >= 2 && p[0].equals("0.0.0.0")) set.add(p[1]);
+                          }
+                          blocked = set;
+                      } catch (Exception e) {
+                          runOnUiThread(() -> Toast.makeText(this,
+                                  "Ad block list failed to load", Toast.LENGTH_LONG).show());
+                      }
+                  }).start();
+              }
+
+              private boolean isAd(String host) {
+                  while (host != null && host.contains(".")) {
+                      if (blocked.contains(host)) return true;
+                      host = host.substring(host.indexOf('.') + 1);
+                  }
+                  return false;
+              }
+
+              private void newTab(String url) {
+                  WebView web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
+                          if (!req.isForMainFrame() && isAd(req.getUrl().getHost())) {
+                              return new WebResourceResponse("text/plain", "utf-8",
+                                      new ByteArrayInputStream(new byte[0]));
+                          }
+                          return null;
+                      }
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                          String scheme = req.getUrl().getScheme();
+                          return !("http".equals(scheme) || "https".equals(scheme));
+                      }
+
+                      @Override
+                      public void onPageStarted(WebView v, String u, Bitmap icon) {
+                          if (tabs.indexOf(v) == current) address.setText(u);
+                      }
+                  });
+                  tabs.add(web);
+                  web.loadUrl(url);
+                  show(tabs.size() - 1);
+              }
+
+              private void show(int index) {
+                  current = index;
+                  page.removeAllViews();
+                  page.addView(tabs.get(index));
+                  address.setText(tabs.get(index).getUrl());
+                  tabButton.setText(String.valueOf(tabs.size()));
+              }
+
+              private void go(String text) {
+                  if (text.isEmpty()) return;
+                  String url;
+                  if (text.startsWith("http://") || text.startsWith("https://")) url = text;
+                  else if (text.contains(".") && !text.contains(" ")) url = "https://" + text;
+                  else url = HOME + "?q=" + Uri.encode(text);
+                  tabs.get(current).loadUrl(url);
+                  address.clearFocus();
+                  ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+                          .hideSoftInputFromWindow(address.getWindowToken(), 0);
+              }
+
+              private String title(WebView w) {
+                  String t = w.getTitle();
+                  return t == null || t.isEmpty() ? "New tab" : t;
+              }
+
+              private void showTabs() {
+                  String[] names = new String[tabs.size()];
+                  for (int i = 0; i < names.length; i++) names[i] = title(tabs.get(i));
+                  new AlertDialog.Builder(this)
+                          .setTitle("Tabs")
+                          .setItems(names, (d, i) -> show(i))
+                          .setPositiveButton("New tab", (d, i) -> newTab(HOME))
+                          .setNegativeButton("Close this tab", (d, i) -> closeTab())
+                          .show();
+              }
+
+              private void closeTab() {
+                  WebView old = tabs.remove(current);
+                  page.removeAllViews();
+                  old.destroy();
+                  if (tabs.isEmpty()) newTab(HOME);
+                  else show(Math.max(0, current - 1));
+              }
+
+              private void addBookmark() {
+                  WebView w = tabs.get(current);
+                  if (w.getUrl() == null) return;
+                  saved.edit().putString(w.getUrl(), title(w)).apply();
+                  Toast.makeText(this, "Bookmarked", Toast.LENGTH_SHORT).show();
+              }
+
+              private void showBookmarks() {
+                  List<String> urls = new ArrayList<>(saved.getAll().keySet());
+                  String[] names = new String[urls.size()];
+                  for (int i = 0; i < names.length; i++) names[i] = saved.getString(urls.get(i), urls.get(i));
+                  AlertDialog dialog = new AlertDialog.Builder(this)
+                          .setTitle("Bookmarks (hold to delete)")
+                          .setItems(names, (d, i) -> tabs.get(current).loadUrl(urls.get(i)))
+                          .create();
+                  dialog.show();
+                  dialog.getListView().setOnItemLongClickListener((list, view, i, id) -> {
+                      saved.edit().remove(urls.get(i)).apply();
+                      dialog.dismiss();
+                      return true;
+                  });
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (tabs.get(current).canGoBack()) tabs.get(current).goBack();
+                  else if (tabs.size() > 1) closeTab();
+                  else super.onBackPressed();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-browser
+          path: app/build/outputs/apk/debug/app-debug.apk
